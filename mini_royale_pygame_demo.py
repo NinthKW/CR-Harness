@@ -16,8 +16,8 @@ mini_royale_pygame_demo.py
     python mini_royale_pygame_demo.py
 
 操作：
-    1-8 或点击底部卡牌：选择卡
-    鼠标点击己方半场任意位置：部署单位，系统自动判断走左路/右路
+    1-4 或点击底部手牌：选择当前 4 张手牌之一
+    鼠标点击己方半场任意位置：部署选中的手牌，系统自动判断走左路/右路
     A：蓝方自动随机部署一次
     R：重开
     ESC：退出
@@ -148,8 +148,16 @@ class Unit:
 @dataclass
 class PlayerState:
     elixir: float = 5.0
-    hand: List[int] = field(default_factory=lambda: list(range(8)))
-    next_card: int = 0
+    # deck_order 是开局随机洗好的 8 张卡顺序。
+    # hand 永远只保存当前可选的 4 张手牌。
+    # draw_queue 保存剩下的循环队列，draw_queue[0] 就是 UI 里可见的 next card。
+    deck_order: List[int] = field(default_factory=list)
+    hand: List[int] = field(default_factory=list)
+    draw_queue: List[int] = field(default_factory=list)
+
+    @property
+    def next_card(self) -> Optional[int]:
+        return self.draw_queue[0] if self.draw_queue else None
 
 
 @dataclass
@@ -181,7 +189,7 @@ class MiniRoyaleEnv:
         self.time_left = MAX_TIME
         self.done = False
         self.winner = None
-        self.players = {BLUE: PlayerState(elixir=5.0), RED: PlayerState(elixir=5.0)}
+        self.players = {BLUE: self._new_player_state(), RED: self._new_player_state()}
         self.towers = [
             Tower(BLUE, "king", ARENA_X + ARENA_W / 2, ARENA_BOTTOM - 65, 5000, 5000, 120, 180, 1.1),
             Tower(BLUE, "left", LEFT_LANE_X, ARENA_BOTTOM - 160, 3050, 3050, 90, 155, 0.9),
@@ -193,11 +201,27 @@ class MiniRoyaleEnv:
         self.last_tower_hp = {BLUE: self.total_tower_hp(BLUE), RED: self.total_tower_hp(RED)}
         return self.observe()
 
+    def _new_player_state(self) -> PlayerState:
+        deck = list(range(len(CARD_SPECS)))
+        self.rng.shuffle(deck)
+        return PlayerState(
+            elixir=5.0,
+            deck_order=deck[:],
+            hand=deck[:4],
+            draw_queue=deck[4:],
+        )
+
     def observe(self) -> Dict:
         return {
             "time_left": self.time_left,
             "blue_elixir": self.players[BLUE].elixir,
             "red_elixir": self.players[RED].elixir,
+            "blue_hand": self.players[BLUE].hand[:],
+            "red_hand": self.players[RED].hand[:],
+            "blue_next_card": self.players[BLUE].next_card,
+            "red_next_card": self.players[RED].next_card,
+            "blue_draw_queue": self.players[BLUE].draw_queue[:],
+            "red_draw_queue": self.players[RED].draw_queue[:],
             "units": [
                 {"owner": u.owner, "card_id": u.card_id, "name": u.name, "lane": u.lane, "x": u.x, "y": u.y, "hp": u.hp, "max_hp": u.max_hp}
                 for u in self.units if u.alive
@@ -283,9 +307,16 @@ class MiniRoyaleEnv:
 
         spec = CARD_SPECS[card_id]
         pstate = self.players[player]
+
+        # 关键规则：不是整套 8 张牌都能出，只能出当前 4 张 hand 里的牌。
+        if card_id not in pstate.hand:
+            return False
+
         if pstate.elixir < spec.cost:
             return False
+
         pstate.elixir -= spec.cost
+        self._cycle_card_after_play(pstate, card_id)
 
         lane = self._infer_lane_from_deploy_x(x)
         base_x = float(x)
@@ -326,6 +357,19 @@ class MiniRoyaleEnv:
             ))
             self.next_uid += 1
         return True
+
+    def _cycle_card_after_play(self, pstate: PlayerState, played_card_id: int) -> None:
+        """模拟 CR 的手牌循环：出一张手牌 -> 立刻从 draw_queue 抽下一张补位 -> 打出的牌放到队尾。"""
+        if played_card_id not in pstate.hand:
+            return
+        slot = pstate.hand.index(played_card_id)
+        if pstate.draw_queue:
+            drawn_card = pstate.draw_queue.pop(0)
+            pstate.hand[slot] = drawn_card
+            pstate.draw_queue.append(played_card_id)
+        else:
+            # 理论上 8 张牌时不会发生；保底避免空队列报错。
+            pstate.hand[slot] = played_card_id
 
     def _infer_lane_from_deploy_x(self, x: float) -> str:
         """æ ¹æ®é¨ç½²ç¹æ¨ªåæ å³å®èµ°å·¦æ¡¥è¿æ¯å³æ¡¥ã"""
@@ -419,7 +463,7 @@ class SimpleAI:
         if self.cooldown > 0:
             return None
         self.cooldown = random.uniform(1.0, 2.2)
-        affordable = [i for i, c in enumerate(CARD_SPECS) if env.players[RED].elixir >= c.cost]
+        affordable = [i for i in env.players[RED].hand if env.players[RED].elixir >= CARD_SPECS[i].cost]
         if not affordable:
             return None
         blue_units = [u for u in env.units if u.owner == BLUE and u.alive]
@@ -441,8 +485,8 @@ class MiniRoyalePygameApp:
         self.small_font = pygame.font.SysFont("arial", 14)
         self.env = MiniRoyaleEnv()
         self.ai = SimpleAI()
-        self.selected_card: Optional[int] = 0
-        self.message = "Click card / press 1-8, then click anywhere in your half to deploy."
+        self.selected_slot: Optional[int] = 0
+        self.message = "Click one of your 4 hand cards / press 1-4, then deploy in your half."
         self.message_timer = 5.0
 
     def run(self):
@@ -461,8 +505,11 @@ class MiniRoyalePygameApp:
                         self.ai = SimpleAI()
                         self.message = "Game restarted."
                         self.message_timer = 2.0
-                    elif pygame.K_1 <= event.key <= pygame.K_8:
-                        self.selected_card = event.key - pygame.K_1
+                    elif pygame.K_1 <= event.key <= pygame.K_4:
+                        self.selected_slot = event.key - pygame.K_1
+                    elif pygame.K_5 <= event.key <= pygame.K_8:
+                        self.message = "Only the current 4 hand cards are playable."
+                        self.message_timer = 1.6
                     elif event.key == pygame.K_a:
                         action = self._random_blue_action()
                         if action:
@@ -481,32 +528,46 @@ class MiniRoyalePygameApp:
 
     def _handle_click(self, pos: Tuple[int, int]) -> Optional[DeployAction]:
         x, y = pos
-        card_idx = self._card_at_pos(x, y)
-        if card_idx is not None:
-            self.selected_card = card_idx
+        hand_slot = self._card_at_pos(x, y)
+        if hand_slot is not None:
+            self.selected_slot = hand_slot
             return None
-        if self.selected_card is None:
-            self.message = "Select a card first."
+
+        if self.selected_slot is None:
+            self.message = "Select one of your 4 hand cards first."
             self.message_timer = 1.6
             return None
+
         if not (ARENA_X <= x <= ARENA_RIGHT and RIVER_Y + RIVER_H <= y <= ARENA_BOTTOM):
             self.message = "Blue can only deploy in bottom half."
             self.message_timer = 1.6
             return None
+
+        blue_hand = self.env.players[BLUE].hand
+        if not (0 <= self.selected_slot < len(blue_hand)):
+            self.selected_slot = 0
+            self.message = "Invalid hand slot."
+            self.message_timer = 1.2
+            return None
+
+        card_id = blue_hand[self.selected_slot]
         lane = self.env._infer_lane_from_deploy_x(x)
-        spec = CARD_SPECS[self.selected_card]
+        spec = CARD_SPECS[card_id]
+
         if self.env.players[BLUE].elixir < spec.cost:
             self.message = f"Not enough elixir for {spec.name}. Need {spec.cost}, have {self.env.players[BLUE].elixir:.1f}."
             self.message_timer = 1.6
             return None
+
         self.message = f"Blue deployed {spec.name} at ({x}, {y}); route = {lane}."
         self.message_timer = 1.4
-        return DeployAction(BLUE, self.selected_card, float(x), float(y))
+        return DeployAction(BLUE, card_id, float(x), float(y))
 
     def _random_blue_action(self) -> Optional[DeployAction]:
-        affordable = [i for i, c in enumerate(CARD_SPECS) if self.env.players[BLUE].elixir >= c.cost]
+        blue_hand = self.env.players[BLUE].hand
+        affordable = [i for i in blue_hand if self.env.players[BLUE].elixir >= CARD_SPECS[i].cost]
         if not affordable:
-            self.message = "Not enough elixir."
+            self.message = "No affordable card in current hand."
             self.message_timer = 1.2
             return None
         card_id = random.choice(affordable)
@@ -516,11 +577,11 @@ class MiniRoyalePygameApp:
         return DeployAction(BLUE, card_id, x, y)
 
     def _card_at_pos(self, x: int, y: int) -> Optional[int]:
-        start_x, card_w, card_h, gap = 165, 82, 72, 10
-        for i in range(8):
-            rect = pygame.Rect(start_x + i * (card_w + gap), CARD_BAR_Y, card_w, card_h)
+        start_x, card_w, card_h, gap = 265, 96, 72, 14
+        for slot in range(4):
+            rect = pygame.Rect(start_x + slot * (card_w + gap), CARD_BAR_Y, card_w, card_h)
             if rect.collidepoint(x, y):
-                return i
+                return slot
         return None
 
     def draw(self):
@@ -617,9 +678,10 @@ class MiniRoyalePygameApp:
         pygame.draw.rect(self.screen, (24, 82, 128), (120, 645, 760, 105), border_radius=8)
         pygame.draw.rect(self.screen, (30, 30, 35), (120, 645, 760, 105), 3, border_radius=8)
 
-        current_elixir = self.env.players[BLUE].elixir
+        pstate = self.env.players[BLUE]
+        current_elixir = pstate.elixir
 
-        # 大号实时圣水显示：类似 CR 左下角的数字。这个值每帧刷新。
+        # 大号实时圣水显示
         pygame.draw.circle(self.screen, COLORS["elixir"], (145, 704), 34)
         pygame.draw.circle(self.screen, (120, 25, 130), (145, 704), 34, 4)
         elixir_big = self.big_font.render(str(int(current_elixir)), True, COLORS["white"])
@@ -627,41 +689,45 @@ class MiniRoyalePygameApp:
         elixir_float = self.small_font.render(f"{current_elixir:.1f}/10", True, COLORS["white"])
         self.screen.blit(elixir_float, (128, 736))
 
-        # 卡牌栏
-        start_x, card_w, card_h, gap = 185, 78, 72, 9
-        for i, spec in enumerate(CARD_SPECS):
-            x = start_x + i * (card_w + gap)
+        # 当前 4 张手牌：这才是可选 action，不再是 8 张都能点。
+        start_x, card_w, card_h, gap = 265, 96, 72, 14
+        for slot, card_id in enumerate(pstate.hand):
+            spec = CARD_SPECS[card_id]
+            x = start_x + slot * (card_w + gap)
             rect = pygame.Rect(x, CARD_BAR_Y, card_w, card_h)
-            selected = self.selected_card == i
+            selected = self.selected_slot == slot
             affordable = current_elixir >= spec.cost
 
             base_color = COLORS["card_selected"] if selected else COLORS["card"]
             pygame.draw.rect(self.screen, base_color, rect, border_radius=8)
             pygame.draw.rect(self.screen, (20, 20, 25), rect, 3, border_radius=8)
 
-            # 圣水不够的卡牌覆盖一层半透明黑色，训练/调试时更容易看出合法动作。
             if not affordable:
                 overlay = pygame.Surface((rect.w, rect.h), pygame.SRCALPHA)
                 overlay.fill((0, 0, 0, 95))
                 self.screen.blit(overlay, rect.topleft)
 
-            # 单位小方块预览
-            pygame.draw.rect(self.screen, spec.color, (rect.centerx - 14, rect.y + 11, 28, 24), border_radius=4)
+            # 手牌 slot 编号，按键 1-4 对应这四张牌。
+            slot_badge = pygame.Rect(rect.x + 5, rect.y + 5, 20, 18)
+            pygame.draw.rect(self.screen, (18, 42, 72), slot_badge, border_radius=4)
+            slot_surf = self.small_font.render(str(slot + 1), True, COLORS["white"])
+            self.screen.blit(slot_surf, (slot_badge.centerx - slot_surf.get_width() // 2, slot_badge.centery - slot_surf.get_height() // 2))
 
-            # 名字
+            # 单位小方块预览
+            pygame.draw.rect(self.screen, spec.color, (rect.centerx - 15, rect.y + 14, 30, 24), border_radius=4)
+
             name_color = COLORS["black"] if selected else COLORS["white"]
             if not affordable and not selected:
                 name_color = (190, 190, 190)
-            name_surf = self.small_font.render(spec.name[:8], True, name_color)
-            self.screen.blit(name_surf, (rect.centerx - name_surf.get_width() // 2, rect.y + 41))
+            name_surf = self.small_font.render(spec.name[:9], True, name_color)
+            self.screen.blit(name_surf, (rect.centerx - name_surf.get_width() // 2, rect.y + 43))
 
-            # 每张牌的圣水消耗，始终显示在卡牌左下角。
-            pygame.draw.circle(self.screen, COLORS["elixir"], (rect.x + 15, rect.bottom - 13), 14)
-            pygame.draw.circle(self.screen, (90, 20, 100), (rect.x + 15, rect.bottom - 13), 14, 2)
+            # 每张手牌的圣水消耗
+            pygame.draw.circle(self.screen, COLORS["elixir"], (rect.x + 18, rect.bottom - 13), 14)
+            pygame.draw.circle(self.screen, (90, 20, 100), (rect.x + 18, rect.bottom - 13), 14, 2)
             cost_surf = self.font.render(str(spec.cost), True, COLORS["white"])
-            self.screen.blit(cost_surf, (rect.x + 15 - cost_surf.get_width() // 2, rect.bottom - 13 - cost_surf.get_height() // 2))
+            self.screen.blit(cost_surf, (rect.x + 18 - cost_surf.get_width() // 2, rect.bottom - 13 - cost_surf.get_height() // 2))
 
-            # 当前选中的卡再显示一个小标签，明确它要消耗多少圣水。
             if selected:
                 tag_text = f"Cost {spec.cost}"
                 tag = self.small_font.render(tag_text, True, COLORS["black"])
@@ -669,20 +735,35 @@ class MiniRoyalePygameApp:
                 pygame.draw.rect(self.screen, COLORS["card_selected"], tag_rect, border_radius=6)
                 self.screen.blit(tag, (tag_rect.x + 6, tag_rect.y + 2))
 
-        # 圣水条：显示实时连续值，和左侧大数字同时刷新。
+        # Next card：只显示，不可点击。模拟 CR 右侧下一张牌。
+        next_card_id = pstate.next_card
+        next_rect = pygame.Rect(724, CARD_BAR_Y, 72, 72)
+        pygame.draw.rect(self.screen, (28, 56, 92), next_rect, border_radius=8)
+        pygame.draw.rect(self.screen, (20, 20, 25), next_rect, 3, border_radius=8)
+        next_label = self.small_font.render("Next", True, COLORS["white"])
+        self.screen.blit(next_label, (next_rect.centerx - next_label.get_width() // 2, next_rect.y - 18))
+        if next_card_id is not None:
+            spec = CARD_SPECS[next_card_id]
+            pygame.draw.rect(self.screen, spec.color, (next_rect.centerx - 13, next_rect.y + 15, 26, 22), border_radius=4)
+            name_surf = self.small_font.render(spec.name[:7], True, COLORS["white"])
+            self.screen.blit(name_surf, (next_rect.centerx - name_surf.get_width() // 2, next_rect.y + 43))
+            pygame.draw.circle(self.screen, COLORS["elixir"], (next_rect.x + 14, next_rect.bottom - 12), 12)
+            cost_surf = self.small_font.render(str(spec.cost), True, COLORS["white"])
+            self.screen.blit(cost_surf, (next_rect.x + 14 - cost_surf.get_width() // 2, next_rect.bottom - 12 - cost_surf.get_height() // 2))
+
+        # 圣水条
         ex, ey, ew, eh = 185, 735, 505, 14
         pygame.draw.rect(self.screen, (15, 35, 55), (ex, ey, ew, eh), border_radius=7)
         fill_w = int(ew * (current_elixir / 10.0))
         pygame.draw.rect(self.screen, COLORS["elixir"], (ex, ey, fill_w, eh), border_radius=7)
-
-        # 十格刻度，方便观察圣水恢复。
         for k in range(1, 10):
             tick_x = ex + int(ew * k / 10)
             pygame.draw.line(self.screen, (80, 80, 100), (tick_x, ey), (tick_x, ey + eh), 1)
 
-        # 选中卡牌详情面板：名称、费用、当前圣水、是否能下。
-        if self.selected_card is not None:
-            spec = CARD_SPECS[self.selected_card]
+        # 选中卡牌详情
+        if self.selected_slot is not None and 0 <= self.selected_slot < len(pstate.hand):
+            card_id = pstate.hand[self.selected_slot]
+            spec = CARD_SPECS[card_id]
             affordable = current_elixir >= spec.cost
             panel = pygame.Rect(705, 718, 160, 32)
             pygame.draw.rect(self.screen, (18, 42, 72), panel, border_radius=8)
@@ -690,6 +771,12 @@ class MiniRoyalePygameApp:
             status = "READY" if affordable else f"NEED {spec.cost - current_elixir:.1f}"
             selected_text = self.small_font.render(f"{spec.name} | Cost {spec.cost} | {status}", True, COLORS["white"])
             self.screen.blit(selected_text, (panel.x + 8, panel.y + 9))
+
+        # 调试显示：当前手牌和循环队列，后续训练 harness 看 action mask 很有用。
+        hand_names = ", ".join(CARD_SPECS[i].name for i in pstate.hand)
+        next_name = CARD_SPECS[pstate.next_card].name if pstate.next_card is not None else "None"
+        cycle_debug = self.small_font.render(f"Hand: {hand_names} | Next: {next_name}", True, (220, 220, 220))
+        self.screen.blit(cycle_debug, (145, 632))
 
         if self.env.done:
             msg = "DRAW - press R to restart" if self.env.winner == "draw" else f"{self.env.winner.upper()} WINS - press R to restart"
@@ -701,8 +788,8 @@ class MiniRoyalePygameApp:
             pygame.draw.rect(self.screen, (0, 0, 0), (130, 8, surf.get_width() + 20, 24), border_radius=6)
             self.screen.blit(surf, (140, 11))
 
-        controls = "1-8 select | click bottom half to deploy | A random deploy | R restart | ESC quit"
-        self.screen.blit(self.small_font.render(controls, True, (210, 210, 210)), (145, 632))
+        controls = "1-4 select hand | click bottom half to deploy | A random deploy | R restart | ESC quit"
+        self.screen.blit(self.small_font.render(controls, True, (210, 210, 210)), (145, 615))
 
 
 def main():
